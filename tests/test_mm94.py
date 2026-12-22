@@ -1,0 +1,236 @@
+"""Tests for the Python port of the 9/4 matrix multiplication core."""
+
+from __future__ import annotations
+
+from fractions import Fraction
+import random
+
+import pytest
+
+from mm94.algorithm import BlockPower, Padded, power_cost
+from mm94.certificates import naive, strassen
+from mm94.cost import (
+    Seed,
+    boundary_scale,
+    ceil_ratio,
+    exact_factor,
+    lambda_a,
+    least_width,
+    numerator,
+    power_bill,
+)
+from mm94.field import PrimeField, RationalField
+
+FIELDS = [RationalField(), PrimeField(101)]
+
+
+def naive_multiply(left, right, field):
+    rows, inner, columns = len(left), len(right), len(right[0])
+    out = [[field.zero] * columns for _ in range(rows)]
+    for i in range(rows):
+        for j in range(columns):
+            acc = field.zero
+            for l in range(inner):
+                acc = field.add(acc, field.mul(left[i][l], right[l][j]))
+            out[i][j] = acc
+    return out
+
+
+def random_matrix(rows, columns, rng, field):
+    if isinstance(field, RationalField):
+        return [[Fraction(rng.randint(-3, 3)) for _ in range(columns)] for _ in range(rows)]
+    return [[rng.randrange(field.p) for _ in range(columns)] for _ in range(rows)]
+
+
+def assert_equal(a, b, field):
+    assert len(a) == len(b)
+    for ra, rb in zip(a, b):
+        assert len(ra) == len(rb)
+        for x, y in zip(ra, rb):
+            assert field.eq(x, y), (x, y)
+
+
+@pytest.mark.parametrize("field", FIELDS)
+def test_strassen_is_a_rank_decomposition(field):
+    strassen().verify(field)
+
+
+@pytest.mark.parametrize("field", FIELDS)
+def test_naive_is_a_rank_decomposition(field):
+    naive(2).verify(field)
+
+
+@pytest.mark.parametrize("field", FIELDS)
+@pytest.mark.parametrize("depth", [1, 2, 3])
+def test_block_power_multiplies_correctly(field, depth):
+    rng = random.Random(depth)
+    algo = BlockPower(strassen(), depth)
+    n = 2**depth
+    left = random_matrix(n, n, rng, field)
+    right = random_matrix(n, n, rng, field)
+    product, _ = algo.evaluate(left, right, field)
+    assert_equal(product, naive_multiply(left, right, field), field)
+
+
+def test_block_power_leaf_count():
+    algo = BlockPower(strassen(), 4)
+    assert algo.multiplications == 7**4
+    assert algo.rows == algo.inner == algo.columns == 16
+
+
+def test_power_cost_matches_power_bill_for_square():
+    for b, rank, depth in [(2, 7, 1), (2, 7, 4), (3, 23, 3), (5, 100, 2)]:
+        assert power_cost(b, b, b, rank, depth) == power_bill(b, rank, depth)[0]
+
+
+def test_power_cost_first_level():
+    # powerCost m n k r 1 = r + 2*r*(m*n + m*k + n*k)
+    m, k, n, r = 3, 4, 5, 6
+    assert power_cost(m, n, k, r, 1) == r + 2 * r * (m * n + m * k + n * k)
+
+
+@pytest.mark.parametrize("field", FIELDS)
+def test_padding_still_multiplies(field):
+    rng = random.Random(11)
+    algo = Padded(BlockPower(strassen(), 2), rows=3, inner=3, columns=3)
+    left = random_matrix(3, 3, rng, field)
+    right = random_matrix(3, 3, rng, field)
+    product, (adds, muls) = algo.evaluate(left, right, field)
+    assert_equal(product, naive_multiply(left, right, field), field)
+    assert muls == 7**2
+
+
+def test_padding_rejects_oversized_shapes():
+    with pytest.raises(ValueError):
+        Padded(BlockPower(strassen(), 1), rows=3, inner=2, columns=2)
+
+
+def test_counting_field_counts_operations():
+    field = RationalField()
+    algo = BlockPower(strassen(), 1)
+    left = [[Fraction(1), Fraction(2)], [Fraction(3), Fraction(4)]]
+    right = [[Fraction(5), Fraction(6)], [Fraction(7), Fraction(8)]]
+    _, (adds, muls) = algo.evaluate(left, right, field)
+    assert muls == 7
+    assert adds > 0
+
+
+def test_ceil_ratio():
+    assert ceil_ratio(4, 2) == 2
+    assert ceil_ratio(5, 2) == 3
+    assert ceil_ratio(0, 3) == 0
+
+
+@pytest.mark.parametrize("k,need", [(0, 0), (0, 5), (1, 2), (2, 26), (3, 10**12), (6, 2**100 + 1)])
+def test_least_width(k, need):
+    q = least_width(k, need)
+    if need > 0:
+        assert q ** (k + 1) >= need
+    assert q == 0 or (q - 1) ** (k + 1) < need
+
+
+@pytest.mark.parametrize("p,a,cost", [(1, 10, 100), (2, 1000, 10**6), (3, 7, 5000)])
+def test_exact_factor_is_least(p, a, cost):
+    C = exact_factor(p, a, cost)
+    assert cost ** (4 * p) <= C ** (4 * p) * a ** (9 * p + 1)
+    if C > 0:
+        assert cost ** (4 * p) > (C - 1) ** (4 * p) * a ** (9 * p + 1)
+
+
+@pytest.mark.parametrize("T,a,d", [(25, 10, 1), (1000, 100, 3), (7, 2, 1)])
+def test_numerator_is_least(T, a, d):
+    b = numerator(T, a, d)
+    assert (T * d) ** 4 <= b**4 * a**9
+    if b > 0:
+        assert (T * d) ** 4 > (b - 1) ** 4 * a**9
+
+
+def test_boundary_scale_spec():
+    b, rank, p = 256, 200_000, 1
+    # hypothesis of boundaryScale_spec
+    assert (5 * rank) ** (4 * p) <= b ** (9 * p + 1)
+    L = boundary_scale(b, rank, p)
+    assert 4 + rank // (b * b) <= L
+    assert L ** (4 * p) <= b ** (p + 1)
+
+
+def test_boundary_scale_uses_log2_floor():
+    b = 2**10 + 123
+    p = 3
+    expected = 2 ** (((b.bit_length() - 1) * (p + 1)) // (4 * p))
+    assert boundary_scale(b, 0, p) == expected
+
+
+def test_seed_constraints_and_exponent():
+    b, rank, p = 256, 4096, 2
+    L = boundary_scale(b, rank, p)
+    if L ** (4 * p) > b ** (p + 1):
+        pytest.skip("boundary scale does not satisfy the rate for this choice")
+    seed = Seed(b=b, rank=rank, L=L, p=p)
+    assert seed.exponent == Fraction(9 * p + 1, 4 * p)
+    assert seed.exponent == Fraction(9, 4) + Fraction(1, 4 * p)
+    assert seed.unit_cost > 0
+    assert seed.grid_factor == 4 * seed.reserve * seed.unit_cost
+    assert seed.panel_factor == seed.panel_reserve * seed.unit_cost
+    assert seed.factor == 4 * b * (7 * rank + 2)
+    assert seed.overhead == 6 * rank * b * b
+
+
+def test_seed_rejects_bad_rate():
+    with pytest.raises(ValueError):
+        Seed(b=256, rank=4096, L=1000, p=1)
+
+
+def test_seed_matches_power_cost():
+    b, rank, p = 256, 4096, 2
+    L = boundary_scale(b, rank, p)
+    if L ** (4 * p) > b ** (p + 1):
+        pytest.skip("rate condition not met")
+    seed = Seed(b=b, rank=rank, L=L, p=p)
+    depth = 2
+    assert seed.quoted_operations(b, b, b, depth) == power_cost(b, b, b, rank, depth)
+
+
+def test_lambda_values():
+    assert lambda_a(1) == Fraction(1)
+    assert lambda_a(2) == Fraction(10, 3)
+    assert lambda_a(3) == Fraction(56, 9)
+    assert lambda_a(4) > 4 ** (4 / 3)
+
+
+def test_benchmark_naive_multiply():
+    from mm94.benchmark import naive_multiply
+
+    field = PrimeField(101)
+    left = [[1, 2], [3, 4]]
+    right = [[5, 6], [7, 8]]
+    assert naive_multiply(left, right, field) == [[19, 22], [43, 50]]
+
+
+def test_benchmark_time_call():
+    from mm94.benchmark import time_call
+
+    best, average = time_call(lambda: None, repeats=3)
+    assert 0 <= best <= average
+
+
+@pytest.mark.parametrize("field", FIELDS)
+@pytest.mark.parametrize("depth", [1, 2, 3])
+def test_classical_strassen_matches_block_power(field, depth):
+    from mm94.classical import strassen_multiply
+
+    rng = random.Random(5 + depth)
+    n = 2**depth
+    left = random_matrix(n, n, rng, field)
+    right = random_matrix(n, n, rng, field)
+    product, counts = strassen_multiply(left, right, field)
+    assert_equal(product, naive_multiply(left, right, field), field)
+    _, block_counts = BlockPower(strassen(), depth).evaluate(left, right, field)
+    assert counts == block_counts
+
+
+def test_classical_strassen_requires_power_of_two():
+    from mm94.classical import strassen_multiply
+
+    with pytest.raises(ValueError):
+        strassen_multiply([[1, 2, 3]], [[1, 2, 3]], PrimeField(101))
