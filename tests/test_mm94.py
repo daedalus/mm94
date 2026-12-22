@@ -339,3 +339,26 @@ def test_operation_counts_with_an_empty_linear_form():
         product, counts = algo.evaluate_counted(left, right, field)
         assert_equal(product, naive_multiply(left, right, field), field)
         assert counts == algo.operation_counts()
+
+
+@pytest.mark.parametrize("cutoff", [1, 2, 4, 8])
+def test_lean_cost_pairs_with_pure_counts(cutoff):
+    # lean_cost models the pure Kronecker power whatever the cutoff, and
+    # pure_operation_counts is the matching count for that program.
+    algo = BlockPower(strassen(), 3, cutoff=cutoff)
+    pure = BlockPower(strassen(), 3)
+    assert algo.lean_cost == pure.lean_cost
+    assert algo.pure_operation_counts() == pure.operation_counts() == (1674, 343)
+    padded = Padded(algo, rows=5, inner=5, columns=5)
+    assert padded.pure_operation_counts() == pure.operation_counts()
+    if cutoff > 1:
+        assert algo.operation_counts() != algo.pure_operation_counts()
+
+
+def test_demo_reports_cutoff_counts_separately(capsys):
+    from mm94 import demo
+
+    demo.main()
+    out = capsys.readouterr().out
+    assert "cutoff=4: pure power: 2401 multiplications, 12870 additions (Lean powerCost = 122521)" in out
+    assert "with cutoff=4: 3136 multiplications, 5520 additions" in out

@@ -30,7 +30,7 @@ Implementation notes
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Optional
 
 from .field import Field, PrimeField
@@ -311,8 +311,19 @@ class BlockPower:
 
     @property
     def lean_cost(self) -> int:
+        """The Lean ``powerCost`` of the pure Kronecker power.
+
+        It ignores ``cutoff``: compare it with :meth:`pure_operation_counts`,
+        not with :meth:`operation_counts`, which counts the hybrid algorithm
+        whenever ``cutoff > 1``.
+        """
         return power_cost(self.base.rows, self.base.columns, self.base.inner,
                           self.base.rank, self.depth)
+
+    def pure_operation_counts(self) -> tuple[int, int]:
+        """``operation_counts`` of the pure power (``cutoff=1``), the program
+        :attr:`lean_cost` describes."""
+        return replace(self, cutoff=1).operation_counts()
 
     # ------------------------------------------------------------------ counts
 
@@ -544,6 +555,9 @@ class Padded:
     @property
     def lean_cost(self) -> int:
         return self.algorithm.lean_cost
+
+    def pure_operation_counts(self) -> tuple[int, int]:
+        return self.algorithm.pure_operation_counts()
 
     def operation_counts(self) -> tuple[int, int]:
         return self.algorithm.operation_counts()

@@ -48,8 +48,7 @@ def demo_strassen() -> None:
     product = algo.evaluate(left, right, field)
     expected = _naive_multiply(left, right, field)
     assert _equal(product, expected, field)
-    adds, muls = algo.operation_counts()
-    print(f"depth 1: {muls} multiplications, {adds} additions (Lean powerCost = {algo.lean_cost})")
+    print(f"depth 1: {_describe_counts(algo)}")
     for depth in (2, 3, 4):
         algo = BlockPower(seed, depth=depth)
         n = 2**depth
@@ -59,11 +58,38 @@ def demo_strassen() -> None:
         product = algo.evaluate(left, right, field)
         expected = _naive_multiply(left, right, field)
         assert _equal(product, expected, field)
+        print(f"depth {depth}: {n}x{n} verified; {_describe_counts(algo)}")
+
+
+def _describe_counts(algo) -> str:
+    """Counts of ``algo``, with the Lean powerCost next to the program it models.
+
+    ``lean_cost`` is the cost of the pure Kronecker power, so it is shown
+    beside the ``cutoff=1`` counts; a larger cutoff's hybrid counts are
+    reported separately rather than against powerCost.
+    """
+    pure_adds, pure_muls = algo.pure_operation_counts()
+    text = (f"pure power: {pure_muls} multiplications, {pure_adds} additions "
+            f"(Lean powerCost = {algo.lean_cost})")
+    cutoff = algo.algorithm.cutoff if isinstance(algo, Padded) else algo.cutoff
+    if cutoff > 1:
         adds, muls = algo.operation_counts()
-        print(
-            f"depth {depth}: {n}x{n} verified; {muls} multiplications, {adds} additions, "
-            f"Lean powerCost = {algo.lean_cost}"
-        )
+        text += f"; with cutoff={cutoff}: {muls} multiplications, {adds} additions"
+    return text
+
+
+def demo_cutoff() -> None:
+    print("\n== Cutoff ==")
+    field = PrimeField(101)
+    n = 16
+    rng = random.Random(99)
+    left = _random_matrix(n, n, rng, field)
+    right = _random_matrix(n, n, rng, field)
+    expected = _naive_multiply(left, right, field)
+    for cutoff in (1, 4, 8):
+        algo = BlockPower(strassen(), depth=4, cutoff=cutoff)
+        assert _equal(algo.evaluate(left, right, field), expected, field)
+        print(f"{n}x{n} Strassen^4, cutoff={cutoff}: {_describe_counts(algo)}")
 
 
 def demo_padding() -> None:
@@ -108,6 +134,7 @@ def demo_lambda() -> None:
 
 def main() -> None:
     demo_strassen()
+    demo_cutoff()
     demo_padding()
     demo_cost()
     demo_lambda()

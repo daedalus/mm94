@@ -51,6 +51,9 @@ Three different counts exist and are reported separately:
   program that does not share work between terms. This is the count the paper's
   bound is proved for, and the paper notes its multiplier is "larger than one
   would wish for practical purposes".
+  It describes the pure Kronecker power and ignores `cutoff`; compare it with
+  `BlockPower.pure_operation_counts()` (the `cutoff=1` counts), which the demo
+  prints beside it, not with the hybrid counts of a larger cutoff.
 * `BlockPower.operation_counts()` is the exact `(additions, multiplications)`
   of the recursive algorithm as implemented, computed statically from the
   sparse schedule -- timed runs never pay for counting. At `cutoff=1` it equals
