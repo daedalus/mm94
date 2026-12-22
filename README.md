@@ -20,7 +20,7 @@ development that are executable at ordinary scale.
 | Python | Lean source | Content |
 |---|---|---|
 | `mm94/algorithm.py` `RankDecomposition` | `ProgramConstruction/BlockData.lean` (`MatrixRankDecomposition`) | A length-`r` decomposition of the matrix multiplication tensor `T_{rows,columns,inner}`, with an exact trilinear-identity check. |
-| `mm94/algorithm.py` `BlockPower` | `ProgramConstruction.lean` (`blockPowerAlgorithm`) | The `depth`-th Kronecker power: multiplies `rows^depth × inner^depth` by `inner^depth × columns^depth` matrices with `rank^depth` leaf products. |
+| `mm94/algorithm.py` `BlockPower` | `ProgramConstruction.lean` (`blockPowerAlgorithm`) | The `depth`-th Kronecker power: multiplies `rows^depth × inner^depth` by `inner^depth × columns^depth` matrices with `rank^depth` leaf products. Recursion stops at a configurable `cutoff` side, and the sparse seed schedule is compiled once per evaluation. |
 | `mm94/algorithm.py` `Padded` | `ProgramConstruction.lean` (`padAlgorithm`) | Restriction of a larger algorithm to an arbitrary smaller rectangle. |
 | `mm94/algorithm.py` `power_cost` | `ProgramConstruction/BlockData.lean` (`powerCost`) | The Lean operation count `c(d+1) = r·c(d) + 2r((rc)^(d+1)+(ri)^(d+1)+(ci)^(d+1))`. |
 | `mm94/cost.py` `Seed`, `boundary_scale`, `unit_cost`, `reserve`, `grid_factor`, `panel_factor`, `factor`, `overhead` | `Application/ArrayProducts.lean`, `Seed` namespace | The multiplier arithmetic and the rate condition `L^(4p) ≤ b^(p+1)` that yields the exponent `9/4 + 1/(4p)`. |
@@ -45,19 +45,40 @@ that states the resulting bound.
 
 ## Operation counts
 
-Two different counts exist and are reported separately:
+Three different counts exist and are reported separately:
 
 * `BlockPower.lean_cost` is the Lean's `powerCost`, a dense straight-line
   program that does not share work between terms. This is the count the paper's
   bound is proved for, and the paper notes its multiplier is "larger than one
   would wish for practical purposes".
-* The `(additions, multiplications)` returned by `evaluate` are the operations
-  actually performed by the recursive evaluation implemented here, with
-  multiplication by compile-time coefficients treated as free (the standard
-  bilinear model). The leaf count `rank^depth` is exact.
+* `BlockPower.operation_counts()` is the exact `(additions, multiplications)`
+  of the recursive algorithm as implemented, computed statically from the
+  sparse schedule -- timed runs never pay for counting. At `cutoff=1` it equals
+  what a counting field measures; for a larger cutoff it counts the hybrid
+  (Strassen levels followed by a schoolbook finish).
+* `BlockPower.evaluate_counted` runs through a counting field and returns the
+  counts it actually performed; it is the reference the static count is tested
+  against. `evaluate` returns only the product.
 
-For Strassen at depth 1: 7 multiplications, 18 additions practically, versus
+For Strassen at depth 1 (`cutoff=1`): 7 multiplications, 18 additions, versus
 `powerCost = 175` in the Lean model.
+
+## Performance notes
+
+`evaluate` is the optimized path:
+
+* the seed's sparse structure is compiled into a schedule once per call;
+* each product is folded into its output blocks immediately;
+* coefficients `±1` bypass scaling, and the `add`/`mul` methods are bound once
+  per loop;
+* recursion stops at `cutoff` and finishes with schoolbook;
+* for prime fields with `p < 2^31` and numpy installed, leaves and large block
+  forms run in int64 with a 15-bit split, so no intermediate overflows.
+
+Measured on GF(2^31-1) with `cutoff=32`: at n=64 the generic block power takes
+~2.7 ms against ~48 ms for the hand-written classical Strassen, and the
+`cutoff=1` pure algorithm is ~550 ms. The cutoff trades fewer Python recursion
+levels for more leaf multiplications; the asymptotic exponent is unchanged.
 
 ## Usage
 
@@ -70,8 +91,11 @@ field = RationalField()
 algo = BlockPower(strassen(), depth=3)          # multiplies 8x8 matrices
 A = [[Fraction(i + j) for j in range(8)] for i in range(8)]
 B = [[Fraction(i - j) for j in range(8)] for i in range(8)]
-C, (adds, muls) = algo.evaluate(A, B, field)    # C == A · B
+C = algo.evaluate(A, B, field)                  # C == A · B
+adds, muls = algo.operation_counts()            # exact counts, no counting field
+C, (adds, muls) = algo.evaluate_counted(A, B, field)  # counts measured instead
 
+tuned = BlockPower(strassen(), depth=3, cutoff=4)     # schoolbook below 4x4
 small = Padded(BlockPower(strassen(), 2), rows=3, inner=3, columns=3)
 
 b, rank, p = 256, 4096, 2
@@ -97,16 +121,19 @@ The benchmark verifies each product against schoolbook multiplication before
 timing it, and compares three implementations:
 
 * `strassen_generic` -- the generic `BlockPower` construction with Strassen's
-  rank-7 seed at depth `d`;
+  rank-7 seed at depth `d` (optimized path, `--cutoff` default 32);
 * `strassen_classical` -- the classical recursive Strassen algorithm
-  (`mm94/classical.py`), written independently;
+  (`mm94/classical.py`), written independently, with the same cutoff;
 * `schoolbook` -- the naive triple loop.
 
 The first two are the same bilinear algorithm, so their product and addition
-counts agree exactly (7/18, 49/198, 343/1674, ...), which cross-checks the
-generic machinery against the classical formulation; the generic version pays
-a constant overhead per level. At these sizes all of them trail schoolbook in
-pure Python -- the port measures the construction, not a tuned implementation.
+counts agree exactly for every cutoff, which cross-checks the generic machinery
+against the classical formulation. With `--cutoff 1` the counts are the pure
+tensor-power ones (7/18, 49/198, 343/1674, ...). The generic implementation has
+the optimized evaluation path, so it now wins against the plain classical
+recursion; at these sizes all Strassen variants trail a single big numpy
+matmul, which is why the cutoff matters. Pass `--cutoff 1` to see the
+unoptimized pure algorithm.
 
 ## Layout
 

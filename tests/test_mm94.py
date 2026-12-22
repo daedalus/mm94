@@ -68,7 +68,7 @@ def test_block_power_multiplies_correctly(field, depth):
     n = 2**depth
     left = random_matrix(n, n, rng, field)
     right = random_matrix(n, n, rng, field)
-    product, _ = algo.evaluate(left, right, field)
+    product = algo.evaluate(left, right, field)
     assert_equal(product, naive_multiply(left, right, field), field)
 
 
@@ -95,9 +95,9 @@ def test_padding_still_multiplies(field):
     algo = Padded(BlockPower(strassen(), 2), rows=3, inner=3, columns=3)
     left = random_matrix(3, 3, rng, field)
     right = random_matrix(3, 3, rng, field)
-    product, (adds, muls) = algo.evaluate(left, right, field)
+    product = algo.evaluate(left, right, field)
     assert_equal(product, naive_multiply(left, right, field), field)
-    assert muls == 7**2
+    assert algo.multiplications == 7**2
 
 
 def test_padding_rejects_oversized_shapes():
@@ -110,9 +110,48 @@ def test_counting_field_counts_operations():
     algo = BlockPower(strassen(), 1)
     left = [[Fraction(1), Fraction(2)], [Fraction(3), Fraction(4)]]
     right = [[Fraction(5), Fraction(6)], [Fraction(7), Fraction(8)]]
-    _, (adds, muls) = algo.evaluate(left, right, field)
+    _, (adds, muls) = algo.evaluate_counted(left, right, field)
     assert muls == 7
     assert adds > 0
+    assert (adds, muls) == algo.operation_counts()
+
+
+@pytest.mark.parametrize("cutoff", [1, 2, 4])
+@pytest.mark.parametrize("depth", [1, 2, 3])
+def test_operation_counts_match_counted(cutoff, depth):
+    field = RationalField()
+    rng = random.Random(17 + depth)
+    n = 2**depth
+    algo = BlockPower(strassen(), depth, cutoff=cutoff)
+    left = random_matrix(n, n, rng, field)
+    right = random_matrix(n, n, rng, field)
+    product, counted = algo.evaluate_counted(left, right, field)
+    assert_equal(product, naive_multiply(left, right, field), field)
+    assert counted == algo.operation_counts()
+
+
+@pytest.mark.parametrize("field", FIELDS)
+@pytest.mark.parametrize("cutoff", [2, 4])
+def test_cutoff_multiplies_correctly(field, cutoff):
+    rng = random.Random(23 + cutoff)
+    algo = BlockPower(strassen(), 3, cutoff=cutoff)
+    n = 8
+    left = random_matrix(n, n, rng, field)
+    right = random_matrix(n, n, rng, field)
+    product = algo.evaluate(left, right, field)
+    assert_equal(product, naive_multiply(left, right, field), field)
+
+
+def test_numpy_leaf_matches_pure_python():
+    # p = 2^31 - 1 exercises the split int64 path; cutoff 8 makes every leaf 8x8.
+    field = PrimeField(2**31 - 1)
+    rng = random.Random(31)
+    n = 64
+    left = random_matrix(n, n, rng, field)
+    right = random_matrix(n, n, rng, field)
+    fast = BlockPower(strassen(), 6, cutoff=8).evaluate(left, right, field)
+    reference = naive_multiply(left, right, field)
+    assert_equal(fast, reference, field)
 
 
 def test_ceil_ratio():
@@ -216,17 +255,18 @@ def test_benchmark_time_call():
 
 @pytest.mark.parametrize("field", FIELDS)
 @pytest.mark.parametrize("depth", [1, 2, 3])
-def test_classical_strassen_matches_block_power(field, depth):
-    from mm94.classical import strassen_multiply
+@pytest.mark.parametrize("cutoff", [1, 2])
+def test_classical_strassen_matches_block_power(field, depth, cutoff):
+    from mm94.classical import strassen_multiply_counted
 
     rng = random.Random(5 + depth)
     n = 2**depth
     left = random_matrix(n, n, rng, field)
     right = random_matrix(n, n, rng, field)
-    product, counts = strassen_multiply(left, right, field)
+    product, counts = strassen_multiply_counted(left, right, field, cutoff)
     assert_equal(product, naive_multiply(left, right, field), field)
-    _, block_counts = BlockPower(strassen(), depth).evaluate(left, right, field)
-    assert counts == block_counts
+    algo = BlockPower(strassen(), depth, cutoff=cutoff)
+    assert counts == algo.operation_counts()
 
 
 def test_classical_strassen_requires_power_of_two():

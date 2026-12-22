@@ -14,7 +14,9 @@ multiplication once, then times three algorithms:
 
 The first two are the same bilinear algorithm, so their product and addition
 counts should agree exactly; the benchmark is also a cross-check of the
-generic machinery against the classical formulation.
+generic machinery against the classical formulation.  Counts are computed
+statically (:meth:`BlockPower.operation_counts`), so the timed runs do no
+counting.
 
 Output is flushed line by line, and every completed row is written to a JSON
 cache.  Re-running with the same arguments reuses the cached rows, so a long
@@ -28,9 +30,8 @@ import json
 import os
 import random
 import time
-from statistics import mean
 
-from .algorithm import BlockPower, CountingField
+from .algorithm import BlockPower
 from .certificates import strassen
 from .classical import strassen_multiply
 from .field import PrimeField
@@ -61,13 +62,6 @@ def naive_multiply(left, right, field):
     return out
 
 
-def naive_multiply_counted(left, right, field):
-    """Schoolbook with the same operation counting as the other algorithms."""
-    counting = CountingField(field)
-    product = naive_multiply(left, right, counting)
-    return product, (counting.additions, counting.multiplications)
-
-
 def _equal(a, b, field) -> bool:
     return all(field.eq(x, y) for ra, rb in zip(a, b) for x, y in zip(ra, rb))
 
@@ -79,7 +73,7 @@ def time_call(call, repeats: int) -> tuple[float, float]:
         start = time.perf_counter()
         call()
         samples.append(time.perf_counter() - start)
-    return min(samples), mean(samples)
+    return min(samples), sum(samples) / len(samples)
 
 
 def load_cache(path: str | None) -> dict:
@@ -131,6 +125,8 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument("--repeats", type=int, default=3,
                         help="timed runs per size (default 3)")
     parser.add_argument("--seed", type=int, default=2026, help="random seed")
+    parser.add_argument("--cutoff", type=int, default=32,
+                        help="side at which recursion stops and schoolbook runs (default 32)")
     parser.add_argument("--cache", default="benchmark-cache.json",
                         help="JSON file of cached measurements (default benchmark-cache.json)")
     parser.add_argument("--no-cache", action="store_true",
@@ -141,7 +137,7 @@ def main(argv: list[str] | None = None) -> None:
 
     field = PrimeField(2**31 - 1)
     rng = random.Random(args.seed)
-    say(f"field GF({field.p}), repeats: {args.repeats}, "
+    say(f"field GF({field.p}), repeats: {args.repeats}, cutoff: {args.cutoff}, "
         f"cache: {cache_path or 'disabled'}")
     say(f"{'n':>4} {'algorithm':>20} {'products':>10} {'additions':>12} "
         f"{'best ms':>10} {'mean ms':>10}")
@@ -151,16 +147,20 @@ def main(argv: list[str] | None = None) -> None:
         n = 2**depth
         left = random_matrix(n, n, rng, field)
         right = random_matrix(n, n, rng, field)
-        block_pow = BlockPower(strassen(), depth)
+        block_pow = BlockPower(strassen(), depth, cutoff=args.cutoff)
+        counts = block_pow.operation_counts()
         runs = [
-            ("strassen_generic", lambda: block_pow.evaluate(left, right, field)),
-            ("strassen_classical", lambda: strassen_multiply(left, right, field)),
-            ("schoolbook", lambda: naive_multiply_counted(left, right, field)),
+            ("strassen_generic", lambda: block_pow.evaluate(left, right, field), counts),
+            ("strassen_classical",
+             lambda: strassen_multiply(left, right, field, args.cutoff), counts),
+            ("schoolbook", lambda: naive_multiply(left, right, field),
+             (n * n * (n - 1), n**3)),
         ]
         expected = None
         best_times = {}
-        for name, run in runs:
-            key = f"{name}|n={n}|repeats={args.repeats}|seed={args.seed}"
+        for name, run, (additions, products) in runs:
+            key = (f"{name}|n={n}|repeats={args.repeats}|seed={args.seed}"
+                   f"|cutoff={args.cutoff}")
             cached = cache.get(key)
             if cached is not None:
                 best_times[name] = cached["best_ms"]
@@ -169,7 +169,7 @@ def main(argv: list[str] | None = None) -> None:
                 continue
             if expected is None:
                 expected = naive_multiply(left, right, field)
-            product, (additions, products) = run()
+            product = run()
             if not _equal(product, expected, field):
                 raise AssertionError(f"{name} failed at n={n}")
             best, avg = time_call(run, args.repeats)

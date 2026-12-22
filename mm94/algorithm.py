@@ -13,19 +13,41 @@ This ports the executable core of
 and the cost formula ``BlockData.powerCost`` from
 ``rdpc/MatrixMultiplicationExponent/ProgramConstruction/BlockData.lean``.
 
-The Lean program compiler is a straight-line arithmetic program over the
-coefficient table.  Here the same bilinear algorithm is evaluated
-recursively; the number of leaf multiplications is exact and the additions
-are counted while the algorithm runs.
+Implementation notes
+--------------------
+* The sparse structure of the seed is compiled once per evaluation into a
+  schedule, so nodes never rescan zero coefficients.
+* Each product is accumulated into its output blocks as soon as it is
+  produced (no intermediate product array).
+* Recursion stops at a configurable ``cutoff`` side and finishes with a
+  schoolbook product.
+* ``operation_counts`` computes the exact addition and multiplication
+  counts statically, so timed runs never pay for a counting field.
+* For prime fields with ``p < 2^31`` and numpy installed, the leaf product
+  and large block forms run vectorised in int64 (with a 15-bit split so no
+  intermediate overflows).
 """
 
 from __future__ import annotations
 
 from dataclasses import dataclass
+from typing import Optional
 
-from .field import Field
+from .field import Field, PrimeField
+
+try:  # numpy is optional: it only accelerates prime-field work
+    import numpy as np
+except ImportError:  # pragma: no cover - depends on the environment
+    np = None
 
 Matrix = list[list]
+
+# Above this many entries a block sum is worth handing to numpy.
+_VECTORIZE_AREA = 1024
+# Inner dimensions up to this are safe for the split int64 leaf product.
+_VECTORIZE_INNER = 1024
+# Split width for exact int64 modular matrix multiplication.
+_SPLIT_BITS = 15
 
 
 def _zeros(rows: int, columns: int, zero):
@@ -59,53 +81,45 @@ def _assemble(blocks: list[list[Matrix]], rows: int, columns: int) -> Matrix:
     return out
 
 
-class CountingField:
-    """Wrap a field and count ``add`` and ``mul`` calls.
+def _schoolbook(left: Matrix, right: Matrix, field: Field) -> Matrix:
+    rows, inner, columns = len(left), len(right), len(right[0])
+    out = [[field.zero] * columns for _ in range(rows)]
+    for i in range(rows):
+        row = left[i]
+        out_row = out[i]
+        for j in range(columns):
+            if inner == 0:
+                continue
+            acc = field.mul(row[0], right[0][j])
+            for l in range(1, inner):
+                acc = field.add(acc, field.mul(row[l], right[l][j]))
+            out_row[j] = acc
+    return out
 
-    This mirrors the Lean ``CountingField`` in ``rdpc/Paper.lean``.  Scaling
-    by a coefficient is routed through :meth:`scale` so that it is not
-    charged as a field multiplication (the usual bilinear model).
+
+def _vectorizable(field: Field) -> bool:
+    """Whether int64 numpy arithmetic is exact for this field."""
+    return (
+        np is not None
+        and isinstance(field, PrimeField)
+        and field.p < 2**31
+    )
+
+
+def _schoolbook_numpy(left: Matrix, right: Matrix, field: PrimeField) -> Matrix:
+    """Exact modular matrix product in int64, splitting one operand in 15 bits.
+
+    ``A @ B_lo`` and ``A @ B_hi`` have entries below ``2^31 * 2^16 * inner``,
+    which stays inside int64 for ``inner <= 1024``; the two halves are then
+    recombined modulo ``p``.
     """
-
-    def __init__(self, field: Field) -> None:
-        self.field = field
-        self.additions = 0
-        self.multiplications = 0
-        self.zero = field.zero
-        self.one = field.one
-
-    def add(self, x, y):
-        self.additions += 1
-        return self.field.add(x, y)
-
-    def sub(self, x, y):
-        self.additions += 1
-        return self.field.sub(x, y)
-
-    def neg(self, x):
-        return self.field.neg(x)
-
-    def mul(self, x, y):
-        self.multiplications += 1
-        return self.field.mul(x, y)
-
-    def scale(self, coefficient, x):
-        # Multiplication by a compile-time constant: free in the bilinear
-        # model, but the constant must be embedded in the target field first
-        # (a rational coefficient is not an element of GF(p) as-is).
-        return self.field.mul(self.field.of_rational(coefficient), x)
-
-    def inv(self, x):
-        return self.field.inv(x)
-
-    def of_rational(self, x):
-        return self.field.of_rational(x)
-
-    def is_zero(self, x) -> bool:
-        return self.field.is_zero(x)
-
-    def eq(self, x, y) -> bool:
-        return self.field.eq(x, y)
+    p = field.p
+    a = np.asarray(left, dtype=np.int64)
+    b = np.asarray(right, dtype=np.int64)
+    low = b & ((1 << _SPLIT_BITS) - 1)
+    high = b >> _SPLIT_BITS
+    product = (a @ low + ((a @ high) % p) * (1 << _SPLIT_BITS)) % p
+    return product.tolist()
 
 
 @dataclass(frozen=True)
@@ -181,16 +195,103 @@ def power_cost(rows: int, columns: int, inner: int, rank: int, depth: int) -> in
     return cost
 
 
+class CountingField:
+    """Wrap a field and count ``add`` and ``mul`` calls.
+
+    Mirrors the Lean ``CountingField`` in ``rdpc/Paper.lean``.  Scaling by a
+    coefficient is routed through :meth:`scale` so it is not charged as a
+    field multiplication (the usual bilinear model).
+    """
+
+    def __init__(self, field: Field) -> None:
+        self.field = field
+        self.additions = 0
+        self.multiplications = 0
+        self.zero = field.zero
+        self.one = field.one
+
+    def add(self, x, y):
+        self.additions += 1
+        return self.field.add(x, y)
+
+    def sub(self, x, y):
+        self.additions += 1
+        return self.field.sub(x, y)
+
+    def neg(self, x):
+        return self.field.neg(x)
+
+    def mul(self, x, y):
+        self.multiplications += 1
+        return self.field.mul(x, y)
+
+    def scale(self, coefficient, x):
+        return self.field.mul(self.field.of_rational(coefficient), x)
+
+    def inv(self, x):
+        return self.field.inv(x)
+
+    def of_rational(self, x):
+        return self.field.of_rational(x)
+
+    def is_zero(self, x) -> bool:
+        return self.field.is_zero(x)
+
+    def eq(self, x, y) -> bool:
+        return self.field.eq(x, y)
+
+
+@dataclass(frozen=True)
+class _Schedule:
+    """Sparse per-term coefficient lists of a seed."""
+
+    left: tuple[tuple[tuple[int, int, object], ...], ...]   # [term] -> (a, b, coefficient)
+    right: tuple[tuple[tuple[int, int, object], ...], ...]  # [term] -> (b, c, coefficient)
+    output: tuple[tuple[tuple[int, int, object], ...], ...]  # [term] -> (a, c, coefficient)
+
+    @staticmethod
+    def compile(decomposition: RankDecomposition) -> "_Schedule":
+        base = decomposition
+        left, right, output = [], [], []
+        for t in range(base.rank):
+            left.append(tuple(
+                (a, b, base.left[a][b][t])
+                for a in range(base.rows)
+                for b in range(base.inner)
+                if base.left[a][b][t] != 0
+            ))
+            right.append(tuple(
+                (b, c, base.right[b][c][t])
+                for b in range(base.inner)
+                for c in range(base.columns)
+                if base.right[b][c][t] != 0
+            ))
+            output.append(tuple(
+                (a, c, base.output[a][c][t])
+                for a in range(base.rows)
+                for c in range(base.columns)
+                if base.output[a][c][t] != 0
+            ))
+        return _Schedule(tuple(left), tuple(right), tuple(output))
+
+
 @dataclass(frozen=True)
 class BlockPower:
-    """The ``depth``-th power of a rank decomposition (``blockPowerAlgorithm``)."""
+    """The ``depth``-th power of a rank decomposition (``blockPowerAlgorithm``).
+
+    ``cutoff`` is the largest matrix side at which the recursion is replaced
+    by a schoolbook product (``cutoff=1`` is the pure Kronecker power).
+    """
 
     base: RankDecomposition
     depth: int
+    cutoff: int = 1
 
     def __post_init__(self) -> None:
         if self.depth < 0:
             raise ValueError("depth must be nonnegative")
+        if self.cutoff < 1:
+            raise ValueError("cutoff must be positive")
 
     @property
     def rows(self) -> int:
@@ -206,114 +307,193 @@ class BlockPower:
 
     @property
     def multiplications(self) -> int:
-        return self.base.rank**self.depth
+        return self.operation_counts()[1]
 
     @property
     def lean_cost(self) -> int:
         return power_cost(self.base.rows, self.base.columns, self.base.inner,
                           self.base.rank, self.depth)
 
-    def evaluate(self, left: Matrix, right: Matrix, field: Field,
-                 counting: CountingField | None = None):
-        """Multiply ``left`` (rows x inner) by ``right`` (inner x columns).
+    # ------------------------------------------------------------------ counts
 
-        Returns the product.  If ``counting`` is supplied its counters hold
-        the number of additions and multiplications performed.
+    def operation_counts(self) -> tuple[int, int]:
+        """Exact ``(additions, multiplications)`` of this algorithm.
+
+        Follows the recursive structure: at every level each term pays
+        ``nnz-1`` block additions to form its left and right linear form, each
+        output block pays one addition per term after the first, and the
+        ``rank`` subproblems recurse.  At the cutoff the count is schoolbook.
         """
+        base = self.base
+        schedule = _Schedule.compile(base)
+        left_nz = [len(terms) for terms in schedule.left]
+        right_nz = [len(terms) for terms in schedule.right]
+        # Additions for one output block are (number of contributing terms - 1).
+        output_nz = sum(
+            max(0, sum(1 for t in range(base.rank) if base.output[a][c][t] != 0) - 1)
+            for a in range(base.rows)
+            for c in range(base.columns)
+        )
+        cutoff = self.cutoff
+
+        def counts(rows: int, inner: int, columns: int, depth: int) -> tuple[int, int]:
+            if depth == 0 or max(rows, inner, columns) <= cutoff:
+                multiplications = rows * inner * columns
+                additions = rows * columns * (inner - 1) if inner else 0
+                return additions, multiplications
+            sub_rows = rows // base.rows
+            sub_inner = inner // base.inner
+            sub_columns = columns // base.columns
+            additions = output_nz * sub_rows * sub_columns
+            for t in range(base.rank):
+                additions += (left_nz[t] - 1) * sub_rows * sub_inner
+                additions += (right_nz[t] - 1) * sub_inner * sub_columns
+            sub_additions, sub_multiplications = counts(
+                sub_rows, sub_inner, sub_columns, depth - 1)
+            return (additions + base.rank * sub_additions,
+                    base.rank * sub_multiplications)
+
+        return counts(self.rows, self.inner, self.columns, self.depth)
+
+    # -------------------------------------------------------------- execution
+
+    def evaluate(self, left: Matrix, right: Matrix, field: Field) -> Matrix:
+        """Multiply ``left`` (rows x inner) by ``right`` (inner x columns)."""
         if len(left) != self.rows or len(right) != self.inner:
             raise ValueError("matrix shapes do not match the algorithm")
-        if counting is None:
-            counting = CountingField(field)
-        result = self._eval(left, right, counting, self.depth)
-        return result, (counting.additions, counting.multiplications)
+        schedule = _Schedule.compile(self.base)
+        return self._eval(left, right, field, self.depth, schedule)
 
-    def _eval(self, left: Matrix, right: Matrix, field: CountingField, depth: int) -> Matrix:
-        if depth == 0:
-            return [[field.mul(left[0][0], right[0][0])]]
+    def evaluate_counted(self, left: Matrix, right: Matrix, field: Field):
+        """Like :meth:`evaluate`, but also return ``(additions, multiplications)``.
 
+        Goes through a counting field, so the vectorised path is disabled.
+        """
+        counting = CountingField(field)
+        product = self.evaluate(left, right, counting)
+        return product, (counting.additions, counting.multiplications)
+
+    def _eval(self, left: Matrix, right: Matrix, field: Field,
+              depth: int, schedule: _Schedule) -> Matrix:
         base = self.base
-        sub_rows = base.rows ** (depth - 1)
-        sub_inner = base.inner ** (depth - 1)
-        sub_columns = base.columns ** (depth - 1)
+        rows, inner, columns = len(left), len(right), len(right[0])
+        if depth == 0 or max(rows, inner, columns) <= self.cutoff:
+            if (_vectorizable(field) and inner <= _VECTORIZE_INNER
+                    and min(rows, inner, columns) >= 4):
+                return _schoolbook_numpy(left, right, field)
+            return _schoolbook(left, right, field)
 
+        sub_rows = rows // base.rows
+        sub_inner = inner // base.inner
+        sub_columns = columns // base.columns
         left_blocks = _split(left, base.rows, base.inner, sub_rows, sub_inner)
         right_blocks = _split(right, base.inner, base.columns, sub_inner, sub_columns)
 
-        products = []
+        out_acc: dict[tuple[int, int], Matrix] = {}
         for t in range(base.rank):
-            lform = self._linear_form(
-                left_blocks, base.left, base.rows, base.inner, t,
-                sub_rows, sub_inner, field,
-            )
-            rform = self._linear_form(
-                right_blocks, base.right, base.inner, base.columns, t,
-                sub_inner, sub_columns, field,
-            )
-            products.append(self._eval(lform, rform, field, depth - 1))
+            lform = _form(left_blocks, schedule.left[t], sub_rows, sub_inner, field)
+            rform = _form(right_blocks, schedule.right[t], sub_inner, sub_columns, field)
+            product = self._eval(lform, rform, field, depth - 1, schedule)
+            for (a, c, coefficient) in schedule.output[t]:
+                key = (a, c)
+                out_acc[key] = _accumulate(
+                    out_acc.get(key), product, coefficient,
+                    sub_rows, sub_columns, field,
+                )
 
         out_blocks = [
-            [None for _ in range(base.columns)]
-            for _ in range(base.rows)
+            [
+                out_acc[(a, c)] if (a, c) in out_acc
+                else _zeros(sub_rows, sub_columns, field.zero)
+                for c in range(base.columns)
+            ]
+            for a in range(base.rows)
         ]
-        for a in range(base.rows):
-            for c in range(base.columns):
-                acc = None
-                for t in range(base.rank):
-                    coefficient = base.output[a][c][t]
-                    if field.is_zero(coefficient):
-                        continue
-                    acc = self._accumulate(acc, products[t], coefficient,
-                                           sub_rows, sub_columns, field)
-                out_blocks[a][c] = acc if acc is not None else _zeros(sub_rows, sub_columns, field.zero)
         return _assemble(out_blocks, sub_rows, sub_columns)
 
-    @staticmethod
-    def _accumulate(acc, block, coefficient, rows, columns, field):
-        """Add ``coefficient * block`` to ``acc`` (allocating ``acc`` if needed).
 
-        Coefficients ``+1`` and ``-1`` are routed through ``add``/``sub``
-        directly, avoiding an intermediate scaled matrix.
-        """
+def _form(blocks, terms, rows: int, columns: int, field: Field) -> Matrix:
+    """Sum ``coefficient * blocks[a][b]`` over the sparse term list."""
+    if _vectorizable(field) and rows * columns >= _VECTORIZE_AREA:
+        p = field.p
+        acc = None
+        for (a, b, coefficient) in terms:
+            block = np.asarray(blocks[a][b], dtype=np.int64)
+            c = int(field.of_rational(coefficient))
+            term = (c * block) % p
+            acc = term if acc is None else (acc + term) % p
+        if acc is not None:
+            return acc.tolist()
+
+    acc = None
+    add = field.add
+    mul = field.mul
+    for (a, b, coefficient) in terms:
+        block = blocks[a][b]
         if acc is None:
-            return [
-                [field.scale(coefficient, block[i][j]) for j in range(columns)]
-                for i in range(rows)
-            ]
-        embedded = field.of_rational(coefficient)
-        if field.eq(embedded, field.one):
+            if coefficient == 1:
+                acc = [row[:] for row in block]
+            elif coefficient == -1:
+                acc = [[field.neg(x) for x in row] for row in block]
+            else:
+                constant = field.of_rational(coefficient)
+                acc = [[mul(constant, x) for x in row] for row in block]
+            continue
+        if coefficient == 1:
             for i in range(rows):
                 row, extra = acc[i], block[i]
                 for j in range(columns):
-                    row[j] = field.add(row[j], extra[j])
-        elif field.eq(embedded, field.neg(field.one)):
+                    row[j] = add(row[j], extra[j])
+        elif coefficient == -1:
             for i in range(rows):
                 row, extra = acc[i], block[i]
                 for j in range(columns):
                     row[j] = field.sub(row[j], extra[j])
         else:
+            constant = field.of_rational(coefficient)
             for i in range(rows):
                 row, extra = acc[i], block[i]
                 for j in range(columns):
-                    row[j] = field.add(row[j], field.scale(coefficient, extra[j]))
-        return acc
+                    row[j] = add(row[j], mul(constant, extra[j]))
+    return acc if acc is not None else _zeros(rows, columns, field.zero)
 
-    @staticmethod
-    def _linear_form(blocks, coefficients, outer, count, term, rows, columns, field):
-        """Sum ``coefficients[a][b][term] * blocks[a][b]`` over the outer grid.
 
-        The first nonzero summand initializes the accumulator, so the number
-        of additions is one less than the number of nonzero coefficients --
-        the same count as the classical formulation.
-        """
-        acc = None
-        for a in range(outer):
-            for b in range(count):
-                coefficient = coefficients[a][b][term]
-                if field.is_zero(coefficient):
-                    continue
-                acc = BlockPower._accumulate(acc, blocks[a][b], coefficient,
-                                             rows, columns, field)
-        return acc if acc is not None else _zeros(rows, columns, field.zero)
+def _accumulate(acc: Optional[Matrix], block: Matrix, coefficient,
+                rows: int, columns: int, field: Field) -> Matrix:
+    """Add ``coefficient * block`` to ``acc`` (allocating ``acc`` if needed)."""
+    if acc is None:
+        if coefficient == 1:
+            return [row[:] for row in block]
+        if coefficient == -1:
+            return [[field.neg(x) for x in row] for row in block]
+        constant = field.of_rational(coefficient)
+        return [[field.mul(constant, x) for x in row] for row in block]
+
+    if _vectorizable(field) and rows * columns >= _VECTORIZE_AREA:
+        p = field.p
+        c = int(field.of_rational(coefficient))
+        total = (np.asarray(acc, dtype=np.int64) + c * np.asarray(block, dtype=np.int64)) % p
+        return total.tolist()
+
+    add = field.add
+    if coefficient == 1:
+        for i in range(rows):
+            row, extra = acc[i], block[i]
+            for j in range(columns):
+                row[j] = add(row[j], extra[j])
+    elif coefficient == -1:
+        for i in range(rows):
+            row, extra = acc[i], block[i]
+            for j in range(columns):
+                row[j] = field.sub(row[j], extra[j])
+    else:
+        constant = field.of_rational(coefficient)
+        mul = field.mul
+        for i in range(rows):
+            row, extra = acc[i], block[i]
+            for j in range(columns):
+                row[j] = add(row[j], mul(constant, extra[j]))
+    return acc
 
 
 @dataclass(frozen=True)
@@ -345,8 +525,10 @@ class Padded:
     def lean_cost(self) -> int:
         return self.algorithm.lean_cost
 
-    def evaluate(self, left: Matrix, right: Matrix, field: Field,
-                 counting: CountingField | None = None):
+    def operation_counts(self) -> tuple[int, int]:
+        return self.algorithm.operation_counts()
+
+    def evaluate(self, left: Matrix, right: Matrix, field: Field) -> Matrix:
         big_left = [
             [left[i][j] if (i < self.rows and j < self.inner) else field.zero
              for j in range(self.algorithm.inner)]
@@ -357,6 +539,10 @@ class Padded:
              for j in range(self.algorithm.columns)]
             for i in range(self.algorithm.inner)
         ]
-        product, counts = self.algorithm.evaluate(big_left, big_right, field, counting)
-        cropped = [[product[i][j] for j in range(self.columns)] for i in range(self.rows)]
-        return cropped, counts
+        product = self.algorithm.evaluate(big_left, big_right, field)
+        return [[product[i][j] for j in range(self.columns)] for i in range(self.rows)]
+
+    def evaluate_counted(self, left: Matrix, right: Matrix, field: Field):
+        counting = CountingField(field)
+        product = self.evaluate(left, right, counting)
+        return product, (counting.additions, counting.multiplications)

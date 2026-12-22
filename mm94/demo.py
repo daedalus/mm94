@@ -45,9 +45,10 @@ def demo_strassen() -> None:
     algo = BlockPower(seed, depth=1)
     left = [[Fraction(1), Fraction(2)], [Fraction(3), Fraction(4)]]
     right = [[Fraction(5), Fraction(6)], [Fraction(7), Fraction(8)]]
-    product, (adds, muls) = algo.evaluate(left, right, field)
+    product = algo.evaluate(left, right, field)
     expected = _naive_multiply(left, right, field)
     assert _equal(product, expected, field)
+    adds, muls = algo.operation_counts()
     print(f"depth 1: {muls} multiplications, {adds} additions (Lean powerCost = {algo.lean_cost})")
     for depth in (2, 3, 4):
         algo = BlockPower(seed, depth=depth)
@@ -55,9 +56,10 @@ def demo_strassen() -> None:
         rng = random.Random(1234 + depth)
         left = _random_matrix(n, n, rng, field)
         right = _random_matrix(n, n, rng, field)
-        product, (adds, muls) = algo.evaluate(left, right, field)
+        product = algo.evaluate(left, right, field)
         expected = _naive_multiply(left, right, field)
         assert _equal(product, expected, field)
+        adds, muls = algo.operation_counts()
         print(
             f"depth {depth}: {n}x{n} verified; {muls} multiplications, {adds} additions, "
             f"Lean powerCost = {algo.lean_cost}"
@@ -71,8 +73,9 @@ def demo_padding() -> None:
     rng = random.Random(7)
     left = _random_matrix(3, 3, rng, field)
     right = _random_matrix(3, 3, rng, field)
-    product, (adds, muls) = algo.evaluate(left, right, field)
+    product = algo.evaluate(left, right, field)
     assert _equal(product, _naive_multiply(left, right, field), field)
+    adds, muls = algo.operation_counts()
     print(f"3x3 over GF(101) via padded 4x4 Strassen^2: {muls} multiplications, {adds} additions")
 
 
