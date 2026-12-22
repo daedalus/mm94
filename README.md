@@ -117,33 +117,38 @@ python -m pytest -q
 Benchmark the algorithms on random matrices of increasing size:
 
 ```sh
-python -m mm94.benchmark --max-depth 4 --repeats 3
+python -m mm94.benchmark --max-depth 9 --repeats 1
 ```
 
-The benchmark verifies each product against schoolbook multiplication before
-timing it, and compares three implementations:
+The benchmark verifies each product before timing it, and compares four
+implementations:
 
 * `strassen_generic` -- the generic `BlockPower` construction with Strassen's
   rank-7 seed at depth `d` (optimized path, `--cutoff` default 32);
 * `strassen_classical` -- the classical recursive Strassen algorithm
   (`mm94/classical.py`), written independently, with the same cutoff;
+* `numpy` -- vectorised matrix multiplication (`numpy_matmul`);
 * `schoolbook` -- the naive triple loop.
 
-The first two are the same bilinear algorithm, so their product and addition
-counts agree exactly for every cutoff, which cross-checks the generic machinery
-against the classical formulation. With `--cutoff 1` the counts are the pure
-tensor-power ones (7/18, 49/198, 343/1674, ...). The generic implementation has
-the optimized evaluation path, so it now wins against the plain classical
-recursion; at these sizes all Strassen variants trail a single big numpy
-matmul, which is why the cutoff matters. Pass `--cutoff 1` to see the
-unoptimized pure algorithm.
+It runs in two tracks (`--track both|integer|float`):
+
+* `integer` -- GF(2³¹−1), exact: products are compared exactly and the numpy
+  arm is an exact modular int64 product;
+* `float` -- float64, approximate: products are compared with a relative
+  tolerance and the numpy arm is a plain BLAS product.
+
+The two Strassen rows are the same bilinear algorithm, so their product and
+addition counts agree exactly in both tracks, which cross-checks the generic
+machinery against the classical formulation. With `--cutoff 1` the counts are
+the pure tensor-power ones (7/18, 49/198, 343/1674, ...). Pass `--cutoff 1` to
+see the unoptimized pure algorithm.
 
 ## Layout
 
 ```
 mm94/
   mm94/
-    field.py         # Field protocol, Q and GF(p)
+    field.py         # Field protocol, Q, GF(p) and float64
     algorithm.py     # RankDecomposition, BlockPower, Padded, powerCost
     certificates.py  # Strassen and schoolbook decompositions
     cost.py          # Seed multiplier arithmetic, exact integer helpers

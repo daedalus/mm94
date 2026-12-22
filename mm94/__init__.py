@@ -4,7 +4,7 @@ See ``README.md`` for what is ported from which Lean module and what is out of
 scope.
 """
 
-from .algorithm import BlockPower, CountingField, Padded, RankDecomposition, power_cost
+from .algorithm import BlockPower, CountingField, Padded, RankDecomposition, numpy_matmul, power_cost
 from .certificates import naive, strassen
 from .classical import strassen_multiply
 from .cost import (
@@ -18,11 +18,12 @@ from .cost import (
     numerator,
     power_bill,
 )
-from .field import PrimeField, RationalField
+from .field import FloatField, PrimeField, RationalField
 
 __all__ = [
     "BlockPower",
     "CountingField",
+    "FloatField",
     "Padded",
     "PrimeField",
     "RankDecomposition",
@@ -35,6 +36,7 @@ __all__ = [
     "lambda_exponent_bound",
     "least_width",
     "naive",
+    "numpy_matmul",
     "numerator",
     "power_bill",
     "power_cost",

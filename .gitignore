@@ -2,4 +2,4 @@ __pycache__/
 *.pyc
 .pytest_cache/
 benchmark-cache.json
-benchmark-512.log
+benchmark*.log

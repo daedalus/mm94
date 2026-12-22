@@ -39,7 +39,9 @@ def naive_multiply(left, right, field):
 def random_matrix(rows, columns, rng, field):
     if isinstance(field, RationalField):
         return [[Fraction(rng.randint(-3, 3)) for _ in range(columns)] for _ in range(rows)]
-    return [[rng.randrange(field.p) for _ in range(columns)] for _ in range(rows)]
+    if isinstance(field, PrimeField):
+        return [[rng.randrange(field.p) for _ in range(columns)] for _ in range(rows)]
+    return [[rng.uniform(-1.0, 1.0) for _ in range(columns)] for _ in range(rows)]
 
 
 def assert_equal(a, b, field):
@@ -267,6 +269,44 @@ def test_classical_strassen_matches_block_power(field, depth, cutoff):
     assert_equal(product, naive_multiply(left, right, field), field)
     algo = BlockPower(strassen(), depth, cutoff=cutoff)
     assert counts == algo.operation_counts()
+
+
+def test_numpy_matmul_arm():
+    from mm94.algorithm import numpy_matmul
+
+    field = PrimeField(2**31 - 1)
+    rng = random.Random(41)
+    left = random_matrix(6, 5, rng, field)
+    right = random_matrix(5, 7, rng, field)
+    assert_equal(numpy_matmul(left, right, field), naive_multiply(left, right, field), field)
+    with pytest.raises(ValueError):
+        numpy_matmul([[Fraction(1)]], [[Fraction(1)]], RationalField())
+
+
+def test_float_track():
+    from mm94.field import FloatField
+
+    field = FloatField()
+    rng = random.Random(51)
+    algo = BlockPower(strassen(), 3, cutoff=2)
+    left = random_matrix(8, 8, rng, field)
+    right = random_matrix(8, 8, rng, field)
+    product = algo.evaluate(left, right, field)
+    expected = naive_multiply(left, right, field)
+    assert all(abs(x - y) <= 1e-9 for ra, rb in zip(product, expected)
+               for x, y in zip(ra, rb))
+
+
+def test_numpy_matmul_float():
+    from mm94.algorithm import numpy_matmul
+    from mm94.field import FloatField
+
+    field = FloatField()
+    left = [[1.0, 2.0], [3.0, 4.0]]
+    right = [[0.5, 0.25], [0.125, 0.75]]
+    got = numpy_matmul(left, right, field)
+    expected = naive_multiply(left, right, field)
+    assert all(abs(x - y) <= 1e-12 for ra, rb in zip(got, expected) for x, y in zip(ra, rb))
 
 
 def test_classical_strassen_requires_power_of_two():

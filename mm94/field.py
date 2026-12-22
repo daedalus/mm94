@@ -106,3 +106,44 @@ class PrimeField:
 
     def __repr__(self) -> str:  # pragma: no cover - cosmetic
         return f"GF({self.p})"
+
+
+class FloatField:
+    """Double-precision floating point, for the approximate benchmark track.
+
+    Not a field in the mathematical sense (rounding, and inverses of zero are
+    undefined), but it provides the operation interface the algorithms use.
+    Equality is exact; callers comparing results should use a tolerance.
+    """
+
+    zero = 0.0
+    one = 1.0
+
+    def add(self, x: float, y: float) -> float:
+        return x + y
+
+    def sub(self, x: float, y: float) -> float:
+        return x - y
+
+    def neg(self, x: float) -> float:
+        return -x
+
+    def mul(self, x: float, y: float) -> float:
+        return x * y
+
+    def inv(self, x: float) -> float:
+        if x == 0.0:
+            raise ZeroDivisionError("inverse of zero in a field")
+        return 1.0 / x
+
+    def of_rational(self, x) -> float:
+        return float(x)
+
+    def is_zero(self, x: float) -> bool:
+        return x == 0.0
+
+    def eq(self, x: float, y: float) -> bool:
+        return x == y
+
+    def __repr__(self) -> str:  # pragma: no cover - cosmetic
+        return "float64"

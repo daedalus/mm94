@@ -33,7 +33,7 @@ from __future__ import annotations
 from dataclasses import dataclass, replace
 from typing import Optional
 
-from .field import Field, PrimeField
+from .field import Field, FloatField, PrimeField
 
 try:  # numpy is optional: it only accelerates prime-field work
     import numpy as np
@@ -106,6 +106,11 @@ def _vectorizable(field: Field) -> bool:
     )
 
 
+def _numpy_float(field: Field) -> bool:
+    """Whether numpy float64 (and therefore BLAS) can be used for this field."""
+    return np is not None and isinstance(field, FloatField)
+
+
 def _schoolbook_numpy(left: Matrix, right: Matrix, field: PrimeField) -> Matrix:
     """Exact modular matrix product in int64, splitting one operand in 15 bits.
 
@@ -120,6 +125,25 @@ def _schoolbook_numpy(left: Matrix, right: Matrix, field: PrimeField) -> Matrix:
     high = b >> _SPLIT_BITS
     product = (a @ low + ((a @ high) % p) * (1 << _SPLIT_BITS)) % p
     return product.tolist()
+
+
+def numpy_matmul(left: Matrix, right: Matrix, field: Field) -> Matrix:
+    """Exact modular matrix product on the numpy int64 path.
+
+    Performs the same scalar operations as :func:`_schoolbook`; requires
+    numpy and a prime field with ``p < 2^31``.  For :class:`FloatField` it is
+    a plain float64 product (BLAS).  Used as an independent reference arm by
+    the benchmark.
+    """
+    if _numpy_float(field):
+        a = np.asarray(left, dtype=np.float64)
+        b = np.asarray(right, dtype=np.float64)
+        return (a @ b).tolist()
+    if not _vectorizable(field):
+        raise ValueError(
+            "numpy_matmul needs numpy and either float64 or a prime field with p < 2^31"
+        )
+    return _schoolbook_numpy(left, right, field)
 
 
 @dataclass(frozen=True)
@@ -399,6 +423,10 @@ class BlockPower:
             if (_vectorizable(field) and inner <= _VECTORIZE_INNER
                     and min(rows, inner, columns) >= 4):
                 return _schoolbook_numpy(left, right, field)
+            if _numpy_float(field) and min(rows, inner, columns) >= 4:
+                a = np.asarray(left, dtype=np.float64)
+                b = np.asarray(right, dtype=np.float64)
+                return (a @ b).tolist()
             return _schoolbook(left, right, field)
 
         sub_rows = rows // base.rows
@@ -455,6 +483,15 @@ def _form(blocks, terms, rows: int, columns: int, field: Field) -> Matrix:
         if acc is not None:
             return acc.tolist()
 
+    if _numpy_float(field) and rows * columns >= _VECTORIZE_AREA:
+        acc = None
+        for (a, b, coefficient) in terms:
+            block = np.asarray(blocks[a][b], dtype=np.float64)
+            term = float(field.of_rational(coefficient)) * block
+            acc = term if acc is None else acc + term
+        if acc is not None:
+            return acc.tolist()
+
     acc = None
     add = field.add
     mul = _scale_mul(field)
@@ -504,6 +541,11 @@ def _accumulate(acc: Optional[Matrix], block: Matrix, coefficient,
         p = field.p
         c = int(field.of_rational(coefficient))
         total = (np.asarray(acc, dtype=np.int64) + c * np.asarray(block, dtype=np.int64)) % p
+        return total.tolist()
+
+    if _numpy_float(field) and rows * columns >= _VECTORIZE_AREA:
+        c = float(field.of_rational(coefficient))
+        total = np.asarray(acc, dtype=np.float64) + c * np.asarray(block, dtype=np.float64)
         return total.tolist()
 
     add = field.add
