@@ -346,8 +346,8 @@ class BlockPower:
             sub_columns = columns // base.columns
             additions = output_nz * sub_rows * sub_columns
             for t in range(base.rank):
-                additions += (left_nz[t] - 1) * sub_rows * sub_inner
-                additions += (right_nz[t] - 1) * sub_inner * sub_columns
+                additions += max(0, left_nz[t] - 1) * sub_rows * sub_inner
+                additions += max(0, right_nz[t] - 1) * sub_inner * sub_columns
             sub_additions, sub_multiplications = counts(
                 sub_rows, sub_inner, sub_columns, depth - 1)
             return (additions + base.rank * sub_additions,
@@ -361,6 +361,13 @@ class BlockPower:
         """Multiply ``left`` (rows x inner) by ``right`` (inner x columns)."""
         if len(left) != self.rows or len(right) != self.inner:
             raise ValueError("matrix shapes do not match the algorithm")
+        if _vectorizable(field):
+            # The int64 paths assume entries in [0, p); PrimeField otherwise
+            # accepts any int, so reduce once here (on Python ints, before
+            # any cast, so arbitrarily large entries cannot overflow).
+            p = field.p
+            left = [[x % p for x in row] for row in left]
+            right = [[x % p for x in row] for row in right]
         schedule = _Schedule.compile(self.base)
         return self._eval(left, right, field, self.depth, schedule)
 
@@ -412,6 +419,18 @@ class BlockPower:
         return _assemble(out_blocks, sub_rows, sub_columns)
 
 
+def _scale_mul(field: Field):
+    """Multiplication used for scaling by a seed coefficient.
+
+    Scaling by a constant is free in the bilinear model, so under a
+    :class:`CountingField` it goes to the wrapped field's ``mul`` and is not
+    counted (the same convention as :meth:`CountingField.scale`).
+    """
+    if isinstance(field, CountingField):
+        return field.field.mul
+    return field.mul
+
+
 def _form(blocks, terms, rows: int, columns: int, field: Field) -> Matrix:
     """Sum ``coefficient * blocks[a][b]`` over the sparse term list."""
     if _vectorizable(field) and rows * columns >= _VECTORIZE_AREA:
@@ -427,7 +446,7 @@ def _form(blocks, terms, rows: int, columns: int, field: Field) -> Matrix:
 
     acc = None
     add = field.add
-    mul = field.mul
+    mul = _scale_mul(field)
     for (a, b, coefficient) in terms:
         block = blocks[a][b]
         if acc is None:
@@ -467,7 +486,8 @@ def _accumulate(acc: Optional[Matrix], block: Matrix, coefficient,
         if coefficient == -1:
             return [[field.neg(x) for x in row] for row in block]
         constant = field.of_rational(coefficient)
-        return [[field.mul(constant, x) for x in row] for row in block]
+        mul = _scale_mul(field)
+        return [[mul(constant, x) for x in row] for row in block]
 
     if _vectorizable(field) and rows * columns >= _VECTORIZE_AREA:
         p = field.p
@@ -488,7 +508,7 @@ def _accumulate(acc: Optional[Matrix], block: Matrix, coefficient,
                 row[j] = field.sub(row[j], extra[j])
     else:
         constant = field.of_rational(coefficient)
-        mul = field.mul
+        mul = _scale_mul(field)
         for i in range(rows):
             row, extra = acc[i], block[i]
             for j in range(columns):
