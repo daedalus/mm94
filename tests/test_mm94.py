@@ -7,7 +7,7 @@ import random
 
 import pytest
 
-from mm94.algorithm import BlockPower, Padded, power_cost
+from mm94.algorithm import BlockPower, Padded, RankDecomposition, power_cost
 from mm94.certificates import naive, strassen
 from mm94.cost import (
     Seed,
@@ -274,3 +274,68 @@ def test_classical_strassen_requires_power_of_two():
 
     with pytest.raises(ValueError):
         strassen_multiply([[1, 2, 3]], [[1, 2, 3]], PrimeField(101))
+
+
+def _map_term(tensor, term, function):
+    return tuple(
+        tuple(tuple(function(v) if t == term else v for t, v in enumerate(vec)) for vec in row)
+        for row in tensor
+    )
+
+
+@pytest.mark.parametrize("cutoff", [1, 8])
+@pytest.mark.parametrize("bound", [-(2**31), 2**40, 2**70])
+def test_prime_field_accepts_unreduced_entries(cutoff, bound):
+    # The int64 fast path must agree with PrimeField semantics, which accept
+    # negative and arbitrarily large integers.
+    field = PrimeField(2**31 - 1)
+    rng = random.Random(bound)
+    lo, hi = sorted((0, bound))
+    left = [[rng.randint(lo, hi) for _ in range(8)] for _ in range(8)]
+    right = [[rng.randint(lo, hi) for _ in range(8)] for _ in range(8)]
+    product = BlockPower(strassen(), 3, cutoff=cutoff).evaluate(left, right, field)
+    assert_equal(product, naive_multiply(left, right, field), field)
+    assert all(0 <= x < field.p for row in product for x in row)
+
+
+@pytest.mark.parametrize("field", FIELDS)
+def test_scaling_coefficients_are_not_counted(field):
+    # Rescale one term by 2 on the left and 1/2 on the output: still a valid
+    # decomposition, and the scalings must not be charged as multiplications.
+    base = strassen()
+    seed = RankDecomposition(
+        2, 2, 2, 7,
+        _map_term(base.left, 0, lambda v: 2 * v),
+        base.right,
+        _map_term(base.output, 0, lambda v: v / 2),
+    )
+    seed.verify(field)
+    algo = BlockPower(seed, 2)
+    rng = random.Random(1)
+    left, right = random_matrix(4, 4, rng, field), random_matrix(4, 4, rng, field)
+    product, counts = algo.evaluate_counted(left, right, field)
+    assert_equal(product, naive_multiply(left, right, field), field)
+    assert counts == algo.operation_counts()
+
+
+def test_operation_counts_with_an_empty_linear_form():
+    # An eighth term with an empty left form contributes nothing; the static
+    # count must not go negative for it.
+    base = strassen()
+    zero, one = Fraction(0), Fraction(1)
+
+    def extend(tensor, value):
+        return tuple(tuple(tuple(vec) + (value,) for vec in row) for row in tensor)
+
+    seed = RankDecomposition(2, 2, 2, 8, extend(base.left, zero),
+                             extend(base.right, one), extend(base.output, zero))
+    field = RationalField()
+    seed.verify(field)
+    for depth in (1, 2):
+        algo = BlockPower(seed, depth)
+        rng = random.Random(depth)
+        n = 2**depth
+        left, right = random_matrix(n, n, rng, field), random_matrix(n, n, rng, field)
+        product, counts = algo.evaluate_counted(left, right, field)
+        assert_equal(product, naive_multiply(left, right, field), field)
+        assert counts == algo.operation_counts()
